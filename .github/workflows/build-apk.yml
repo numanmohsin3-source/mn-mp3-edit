@@ -1,0 +1,109 @@
+name: Build MN Mp3 Edit APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Android SDK (API 35)
+        run: |
+          SDK_MANAGER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          echo "Using sdkmanager: $SDK_MANAGER"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Generate signing keystore if secrets not set
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -alias mnmp3edit \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android123 -keypass android123 \
+              -dname "CN=MN Mp3 Edit, O=MNApps, C=PK"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=android123" >> $GITHUB_ENV
+            echo "KEY_ALIAS=mnmp3edit" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=android123" >> $GITHUB_ENV
+          fi
+
+      - name: Run Security Checks, Tests and Build APKs (Debug & Release)
+        run: |
+          gradle verifyDebugZeroPermissions verifyReleaseZeroPermissions testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace > build.log 2>&1 || {
+            tail -n 80 build.log
+            exit 1
+          }
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MN-Mp3-Edit-Release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MN-Mp3-Edit-Debug-APK
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Prepare Named APK Files
+        run: |
+          cp app/build/outputs/apk/release/*.apk MN-Mp3-Edit.apk
+          cp app/build/outputs/apk/debug/*.apk MN-Mp3-Edit-debug.apk
+
+      - name: Read app version
+        id: ver
+        run: echo "version=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release with Direct APK Download
+        uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push'
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.ver.outputs.version) }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            MN-Mp3-Edit.apk
+            MN-Mp3-Edit-debug.apk
+          name: "MN Mp3 Edit v${{ steps.ver.outputs.version }}"
+          body: |
+            ## MN Mp3 Edit v${{ steps.ver.outputs.version }}
+            - 100% Offline, Ad-Free, Zero Permissions (verified via `verifyReleaseZeroPermissions`)
+            - MP3 Trim (Lossless & Effects: Fade, Volume, Speed, 5-Band EQ, ID3)
+            - Merge / Add Songs with optional Crossfade
+            - Split, Convert (MP3/WAV/M4A/OGG/FLAC), Denoise, Normalize, Reverse, Loop & Cover/Tag Editor
+            - MN Music Player display themes (7 dark themes) & 0% background battery architecture
